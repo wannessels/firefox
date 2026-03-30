@@ -13772,6 +13772,13 @@
   value: 2
   mirror: always
 
+# Whether to encrypt cookie values at rest in cookies.sqlite using the
+# OS keystore (macOS Keychain, Windows Credential Manager, libsecret).
+- name: network.cookie.encryptAtRest.enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
 # Stale threshold for cookies in seconds.
 - name: network.cookie.staleThreshold
   type: uint32_t

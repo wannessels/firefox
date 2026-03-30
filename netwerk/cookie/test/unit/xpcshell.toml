@@ -26,4 +26,6 @@ prefs = ["dom.security.https_first=false"]
 
 ["test_schemeMap.js"]
 
+["test_cookie_encryption.js"]
+
 ["test_timestamp_fixup.js"]

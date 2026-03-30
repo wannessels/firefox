@@ -22,6 +22,7 @@ XPIDL_MODULE = "necko_cookie"
 EXPORTS.mozilla.net = [
     "Cookie.h",
     "CookieCommons.h",
+    "CookieCrypto.h",
     "CookieJarSettings.h",
     "CookieKey.h",
     "CookieNotification.h",
@@ -40,6 +41,7 @@ EXPORTS.mozilla.net = [
 UNIFIED_SOURCES += [
     "Cookie.cpp",
     "CookieCommons.cpp",
+    "CookieCrypto.cpp",
     "CookieJarSettings.cpp",
     "CookieLogging.cpp",
     "CookieNotification.cpp",
@@ -76,6 +78,7 @@ LOCAL_INCLUDES += [
     "/intl/uconv",
     "/netwerk/base",
     "/netwerk/protocol/http",
+    "/security/manager/ssl",
 ]
 
 EXTRA_JS_MODULES += [

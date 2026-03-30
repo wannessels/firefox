@@ -4,6 +4,7 @@
 
 #include "Cookie.h"
 #include "CookieCommons.h"
+#include "CookieCrypto.h"
 #include "CookieLogging.h"
 #include "CookiePersistentStorage.h"
 #include "CookieService.h"
@@ -28,7 +29,7 @@
 #include "nsVariant.h"
 #include "prprf.h"
 
-constexpr auto COOKIES_SCHEMA_VERSION = 17;
+constexpr auto COOKIES_SCHEMA_VERSION = 18;
 
 // parameter indexes; see |Read|
 constexpr auto IDX_NAME = 0;
@@ -45,6 +46,7 @@ constexpr auto IDX_SAME_SITE = 10;
 constexpr auto IDX_SCHEME_MAP = 11;
 constexpr auto IDX_PARTITIONED_ATTRIBUTE_SET = 12;
 constexpr auto IDX_UPDATE_TIME_INUSEC = 13;
+constexpr auto IDX_ENCRYPTED_VALUE = 14;
 
 #define COOKIES_FILE "cookies.sqlite"
 
@@ -77,8 +79,22 @@ void BindCookieParameters(mozIStorageBindingParamsArray* aParamsArray,
   rv = params->BindUTF8StringByName("name"_ns, aCookie->Name());
   MOZ_ASSERT(NS_SUCCEEDED(rv));
 
-  rv = params->BindUTF8StringByName("value"_ns, aCookie->Value());
-  MOZ_ASSERT(NS_SUCCEEDED(rv));
+  // Encrypt the cookie value if encryption is available. When encrypted,
+  // the plaintext value column is cleared and the ciphertext is stored
+  // in encryptedValue.
+  nsAutoCString encryptedValue;
+  if (CookieCrypto::IsAvailable() &&
+      CookieCrypto::Encrypt(aCookie->Value(), encryptedValue)) {
+    rv = params->BindUTF8StringByName("value"_ns, ""_ns);
+    MOZ_ASSERT(NS_SUCCEEDED(rv));
+    rv = params->BindUTF8StringByName("encryptedValue"_ns, encryptedValue);
+    MOZ_ASSERT(NS_SUCCEEDED(rv));
+  } else {
+    rv = params->BindUTF8StringByName("value"_ns, aCookie->Value());
+    MOZ_ASSERT(NS_SUCCEEDED(rv));
+    rv = params->BindUTF8StringByName("encryptedValue"_ns, ""_ns);
+    MOZ_ASSERT(NS_SUCCEEDED(rv));
+  }
 
   rv = params->BindUTF8StringByName("host"_ns, aCookie->Host());
   MOZ_ASSERT(NS_SUCCEEDED(rv));
@@ -900,6 +916,10 @@ void CookiePersistentStorage::Activate() {
 
   mCookieFile->AppendNative(nsLiteralCString(COOKIES_FILE));
 
+  // Initialize cookie encryption before starting the cookie thread, since
+  // OSKeyStore must be created on the main thread.
+  CookieCrypto::Initialize();
+
   nsCOMPtr<nsIAsyncShutdownService> svc = components::AsyncShutdown::Service();
   if (svc) {
     nsCOMPtr<nsIAsyncShutdownClient> client;
@@ -1643,7 +1663,56 @@ CookiePersistentStorage::OpenDBResult CookiePersistentStorage::TryInitDB(
             "INTEGER) * 1000000"));
         NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
 
-        // No more upgrades. Update the schema version.
+        [[fallthrough]];
+      }
+
+      case 17: {
+        // Add the encryptedValue column for cookie encryption at rest.
+        rv = mSyncConn->ExecuteSimpleSQL(nsLiteralCString(
+            "ALTER TABLE moz_cookies ADD encryptedValue TEXT DEFAULT ''"));
+        NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
+
+        // Encrypt existing plaintext cookie values if encryption is available.
+        if (CookieCrypto::IsAvailable()) {
+          nsCOMPtr<mozIStorageStatement> readStmt;
+          rv = mSyncConn->CreateStatement(
+              nsLiteralCString("SELECT id, value FROM moz_cookies "
+                               "WHERE value != ''"),
+              getter_AddRefs(readStmt));
+          NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
+
+          nsCOMPtr<mozIStorageStatement> writeStmt;
+          rv = mSyncConn->CreateStatement(
+              nsLiteralCString("UPDATE moz_cookies SET "
+                               "encryptedValue = :encryptedValue, "
+                               "value = '' WHERE id = :id"),
+              getter_AddRefs(writeStmt));
+          NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
+
+          bool hasResult;
+          while (NS_SUCCEEDED(readStmt->ExecuteStep(&hasResult)) && hasResult) {
+            int64_t id = readStmt->AsInt64(0);
+            nsCString plaintext;
+            rv = readStmt->GetUTF8String(1, plaintext);
+            NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
+
+            nsAutoCString encrypted;
+            if (!CookieCrypto::Encrypt(plaintext, encrypted)) {
+              continue;
+            }
+
+            mozStorageStatementScoper scoper(writeStmt);
+            rv = writeStmt->BindInt64ByName("id"_ns, id);
+            NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
+            rv = writeStmt->BindUTF8StringByName("encryptedValue"_ns,
+                                                 encrypted);
+            NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
+            rv = writeStmt->Execute();
+            NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
+          }
+        }
+
+        // Update the schema version.
         rv = mSyncConn->SetSchemaVersion(COOKIES_SCHEMA_VERSION);
         NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
 
@@ -1691,7 +1760,8 @@ CookiePersistentStorage::OpenDBResult CookiePersistentStorage::TryInitDB(
                              "isHttpOnly, "
                              "sameSite, "
                              "schemeMap, "
-                             "isPartitionedAttributeSet "
+                             "isPartitionedAttributeSet, "
+                             "encryptedValue "
                              "FROM moz_cookies"),
             getter_AddRefs(stmt));
         if (NS_SUCCEEDED(rv)) {
@@ -1915,7 +1985,8 @@ CookiePersistentStorage::OpenDBResult CookiePersistentStorage::Read() {
                                                   "sameSite, "
                                                   "schemeMap, "
                                                   "isPartitionedAttributeSet, "
-                                                  "updateTime "
+                                                  "updateTime, "
+                                                  "encryptedValue "
                                                   "FROM moz_cookies"),
                                  getter_AddRefs(stmt));
 
@@ -1960,10 +2031,15 @@ CookiePersistentStorage::OpenDBResult CookiePersistentStorage::Read() {
     (void)attrs.PopulateFromSuffix(suffix);
 
     CookieKey key(baseDomain, attrs);
+    UniquePtr<CookieStruct> cookieData = GetCookieFromRow(stmt);
+    if (!cookieData) {
+      // Decryption failed; skip this cookie.
+      continue;
+    }
     CookieDomainTuple* tuple = mReadArray.AppendElement();
     tuple->key = std::move(key);
     tuple->originAttributes = attrs;
-    tuple->cookie = GetCookieFromRow(stmt);
+    tuple->cookie = std::move(cookieData);
   }
 
   COOKIE_LOGSTRING(LogLevel::Debug,
@@ -1972,7 +2048,7 @@ CookiePersistentStorage::OpenDBResult CookiePersistentStorage::Read() {
   return RESULT_OK;
 }
 
-// Extract data from a single result row and create an Cookie.
+// Extract data from a single result row and create a Cookie.
 UniquePtr<CookieStruct> CookiePersistentStorage::GetCookieFromRow(
     mozIStorageStatement* aRow) {
   nsCString name;
@@ -1983,6 +2059,25 @@ UniquePtr<CookieStruct> CookiePersistentStorage::GetCookieFromRow(
   MOZ_ASSERT(NS_SUCCEEDED(rv));
   rv = aRow->GetUTF8String(IDX_VALUE, value);
   MOZ_ASSERT(NS_SUCCEEDED(rv));
+
+  // If there is an encrypted value, try to decrypt it. Fall back to the
+  // plaintext value column for backward compatibility.
+  nsCString encryptedValue;
+  rv = aRow->GetUTF8String(IDX_ENCRYPTED_VALUE, encryptedValue);
+  MOZ_ASSERT(NS_SUCCEEDED(rv));
+  if (!encryptedValue.IsEmpty()) {
+    nsCString decrypted;
+    if (CookieCrypto::Decrypt(encryptedValue, decrypted)) {
+      value = std::move(decrypted);
+    } else {
+      COOKIE_LOGSTRING(
+          LogLevel::Warning,
+          ("GetCookieFromRow(): failed to decrypt cookie '%s', discarding",
+           name.get()));
+      return nullptr;
+    }
+  }
+
   rv = aRow->GetUTF8String(IDX_HOST, host);
   MOZ_ASSERT(NS_SUCCEEDED(rv));
   rv = aRow->GetUTF8String(IDX_PATH, path);
@@ -2216,7 +2311,8 @@ nsresult CookiePersistentStorage::InitDBConnInternal() {
                        "sameSite, "
                        "schemeMap, "
                        "isPartitionedAttributeSet, "
-                       "updateTime "
+                       "updateTime, "
+                       "encryptedValue "
                        ") VALUES ("
                        ":originAttributes, "
                        ":name, "
@@ -2231,7 +2327,8 @@ nsresult CookiePersistentStorage::InitDBConnInternal() {
                        ":sameSite, "
                        ":schemeMap, "
                        ":isPartitionedAttributeSet, "
-                       ":updateTime "
+                       ":updateTime, "
+                       ":encryptedValue "
                        ")"),
       getter_AddRefs(mStmtInsert));
   NS_ENSURE_SUCCESS(rv, rv);
@@ -2277,6 +2374,7 @@ nsresult CookiePersistentStorage::CreateTableWorker(const char* aName) {
       "schemeMap INTEGER DEFAULT 0, "
       "isPartitionedAttributeSet INTEGER DEFAULT 0, "
       "updateTime INTEGER, "
+      "encryptedValue TEXT DEFAULT '', "
       "CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes)"
       ")");
   return mSyncConn->ExecuteSimpleSQL(command);
